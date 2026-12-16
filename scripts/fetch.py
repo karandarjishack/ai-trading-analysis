@@ -197,7 +197,7 @@ def idx_from_stooq(sym):
 
 
 # ---------------- Yahoo Finance (same-day session + indices) ----------------
-def yahoo_bars(symbol, tries=3):
+def yahoo_bars(symbol, tries=4):
     """Daily bars (oldest->newest) as (date, o, h, l, c, v) tuples."""
     sym = urllib.parse.quote(symbol)
     url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
@@ -219,7 +219,7 @@ def yahoo_bars(symbol, tries=3):
             if len(bars) >= 25:
                 return bars
         except Exception:
-            time.sleep(2 * (a + 1))
+            time.sleep(3 * (2 ** a))
     return []
 
 
@@ -266,13 +266,30 @@ def fetch_indices(prev):
                 old_idx[_new] = old_idx[o]
 
     def put(key, label, mkt, fns):
-        """Try each (fn, args) source in order; last-known value is final fallback."""
-        for fn, args in fns:
+        """Try each (fn, args) source in order; last-known value is final fallback.
+        If the primary (Yahoo) source fails but the previous payload is fresh
+        (<26h), keep the previous index rather than an older-session fallback
+        value — a refresh must never move an index backwards a session."""
+        prev_age_h = None
+        try:
+            prev_dt = datetime.strptime(prev.get("generated_at_utc", ""),
+                                        "%Y-%m-%d %H:%M UTC").replace(
+                                            tzinfo=timezone.utc)
+            prev_age_h = (datetime.now(timezone.utc) - prev_dt).total_seconds() / 3600
+        except Exception:
+            pass
+        for i, (fn, args) in enumerate(fns):
             try:
                 idx[key] = {"name": label, "market": mkt, **fn(*args)}
                 return
             except Exception as e:
                 print(f"  index {label} via {fn.__name__} failed ({e})")
+                old = (prev.get("indices", {}) or {}).get(key)
+                if i == 0 and old and prev_age_h is not None and prev_age_h < 26:
+                    idx[key] = old
+                    print(f"  index {label}: kept previous (fresh) over "
+                          f"older-session fallback")
+                    return
         old = (prev.get("indices", {}) or {}).get(key)
         if old:
             idx[key] = old
@@ -469,20 +486,23 @@ def et_now():
 
 
 def us_source():
-    """'yahoo' when outside the US session and Yahoo already has a newer
+    """(source, yahoo_session_date, nasdaq_session_date).
+    'yahoo' when outside the US session and Yahoo already has a newer
     session than Nasdaq (Nasdaq publishes hours after the close);
     'nasdaq' otherwise, including all intraday runs."""
+    nb = nasdaq_history("NVDA")
+    nasdaq_date = nb[-1][0].date().isoformat() if nb else None
     now = et_now()
     mins = now.hour * 60 + now.minute
     if now.weekday() < 5 and 9 * 60 + 30 <= mins < 16 * 60:
-        return "nasdaq"
-    nb = nasdaq_history("NVDA")
+        return "nasdaq", None, nasdaq_date
     yb = yahoo_bars("NVDA")
-    if nb and yb and yb[-1][0].date() > nb[-1][0].date():
-        print(f"  Nasdaq latest {nb[-1][0].date()}, Yahoo latest "
-              f"{yb[-1][0].date()} -> US via Yahoo", flush=True)
-        return "yahoo"
-    return "nasdaq"
+    yahoo_date = yb[-1][0].date().isoformat() if yb else None
+    if yahoo_date and (not nasdaq_date or yahoo_date > nasdaq_date):
+        print(f"  Nasdaq latest {nasdaq_date}, Yahoo latest "
+              f"{yahoo_date} -> US via Yahoo", flush=True)
+        return "yahoo", yahoo_date, nasdaq_date
+    return "nasdaq", yahoo_date, nasdaq_date
 
 
 def main():
@@ -497,17 +517,19 @@ def main():
     print(f"universe: {len(US_T)} US + {len(IN_T)} IN", flush=True)
 
     # ---- US via Nasdaq, Yahoo when it has the newer session ----
-    src = us_source()
+    src, yahoo_date, nasdaq_date = us_source()
+    session_date = yahoo_date if src == "yahoo" else nasdaq_date
     primary = yahoo_bars if src == "yahoo" else nasdaq_history
     secondary = nasdaq_history if src == "yahoo" else yahoo_bars
-    print(f"US source: {src}", flush=True)
+    print(f"US source: {src}, session {session_date}", flush=True)
 
     def fetch_us(fetch_fn, tickers):
         def one(sn):
             sym, name = sn
             bars = fetch_fn(sym)
             return analyze_bars(sym, name, "US", bars) if bars else {"error": sym}
-        with ThreadPoolExecutor(max_workers=8) as ex:
+        workers = 4 if fetch_fn is yahoo_bars else 8
+        with ThreadPoolExecutor(max_workers=workers) as ex:
             return list(ex.map(one, tickers))
 
     us_res = fetch_us(primary, US_T)
@@ -518,6 +540,7 @@ def main():
         us_res = fetch_us(nasdaq_history, US_T)
         got = [r for r in us_res if "error" not in r]
         secondary = yahoo_bars
+        session_date = nasdaq_date
     missing = [sn for sn, r in zip(US_T, us_res) if "error" in r]
     if missing:
         fill = fetch_us(secondary, missing)
@@ -547,6 +570,16 @@ def main():
 
     if not ok:
         print("no symbols fetched; keeping previous market.json unchanged")
+        return
+
+    # Never regress: if this run's US session is older than the live
+    # payload's (e.g. Yahoo failed in CI and Nasdaq has not published
+    # today's bars yet), keep the previous market.json untouched.
+    prev_session = prev.get("us_session_date")
+    if session_date and prev_session and session_date < prev_session:
+        print(f"new US session {session_date} is older than live "
+              f"{prev_session}; keeping previous market.json unchanged",
+              flush=True)
         return
 
     us = [s for s in ok if s["market"] == "US"]
@@ -587,6 +620,7 @@ def main():
     tech = build_tech(ok)
     payload = {
         "generated_at_utc": now.strftime("%Y-%m-%d %H:%M UTC"),
+        "us_session_date": session_date or prev.get("us_session_date"),
         "market_status": market_status(now),
         "indices": fetch_indices(prev),
         "symbols": ok,
