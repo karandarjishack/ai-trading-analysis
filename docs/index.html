@@ -346,7 +346,7 @@ function render(animate){
   const ub=document.getElementById('usBadge'), ib=document.getElementById('inBadge');
   ub.textContent='US: '+(ms.us_open?'OPEN':'CLOSED'); ub.className='badge '+(ms.us_open?'open':'closed');
   ib.textContent='India: '+(ms.india_open?'OPEN':'CLOSED'); ib.className='badge '+(ms.india_open?'open':'closed');
-  document.getElementById('disclaimer').textContent=DATA.disclaimer+' Data refreshes automatically during market hours.';
+  document.getElementById('disclaimer').textContent=DATA.disclaimer+' Data refreshes automatically.';
   for(const mkt of ['US','IN']){
     const el=document.getElementById('panel-'+mkt);
     el.innerHTML=techSection(mkt)+SECDEF.map(([key,title,sub])=>{
