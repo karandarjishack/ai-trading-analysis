@@ -3,8 +3,13 @@
 KD's AI Trading Desk — data pipeline v2 (runner-safe sources).
 
 US stocks : Nasdaq official API (no key) — per-symbol daily history.
+            Outside market hours, if Nasdaq has not yet published the
+            latest session (it lags hours after the close), Yahoo Finance
+            chart API supplies that session instead; symbols missing from
+            the primary source are filled from the other.
 IN stocks : NSE official bhavcopy CSVs (no key) — full-market daily files.
-US indices: Nasdaq API (COMP) + Stooq daily history (^spx, ^dji).
+US indices: Yahoo Finance chart API (^GSPC, ^DJI, ^IXIC), Stooq/Nasdaq
+            fallbacks, last-known value as final fallback.
 IN indices: NSE ind_close_all CSV (Nifty 50, Nifty Bank).
 
 Runs a 6-agent desk over the results, and writes docs/data/market.json:
@@ -130,9 +135,14 @@ def fetch_bhav(dt):
         raw = http_get(bhav_url(dt)).decode("utf-8", "ignore")
         out = {}
         for row in csv.DictReader(io.StringIO(raw), skipinitialspace=True):
-            if row.get("SERIES", "").strip() != "EQ" or not row.get("SYMBOL"):
+            # EQ = regular equity, BE = trade-to-trade, RR = REITs.
+            # Symbols move between EQ/BE (e.g. HFCL); REITs trade only in RR.
+            series = row.get("SERIES", "").strip()
+            if series not in ("EQ", "BE", "RR") or not row.get("SYMBOL"):
                 continue
             sym = row["SYMBOL"].strip()
+            if sym in out and series != "EQ":
+                continue
             out[sym] = (dt, fnum(row["OPEN_PRICE"]), fnum(row["HIGH_PRICE"]),
                         fnum(row["LOW_PRICE"]), fnum(row["CLOSE_PRICE"]),
                         fnum(row["TTL_TRD_QNTY"]))
@@ -186,6 +196,41 @@ def idx_from_stooq(sym):
     return {"price": fnum(rows[-1][4]), "chg_pct": pct(fnum(rows[-1][4]), fnum(rows[-2][4]))}
 
 
+# ---------------- Yahoo Finance (same-day session + indices) ----------------
+def yahoo_bars(symbol, tries=3):
+    """Daily bars (oldest->newest) as (date, o, h, l, c, v) tuples."""
+    sym = urllib.parse.quote(symbol)
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
+           f"?range=6mo&interval=1d")
+    for a in range(tries):
+        try:
+            d = json.loads(http_get(url))
+            res = d["chart"]["result"][0]
+            q = res["indicators"]["quote"][0]
+            bars = []
+            for i, t in enumerate(res["timestamp"]):
+                c = q["close"][i]
+                if c is None:
+                    continue
+                dt = datetime.fromtimestamp(t, timezone.utc)
+                bars.append((dt, q["open"][i] or c, q["high"][i] or c,
+                             q["low"][i] or c, c, q["volume"][i] or 0))
+            bars.sort(key=lambda b: b[0])
+            if len(bars) >= 25:
+                return bars
+        except Exception:
+            time.sleep(2 * (a + 1))
+    return []
+
+
+def idx_from_yahoo(sym):
+    bars = yahoo_bars(sym)
+    if len(bars) < 2:
+        raise ValueError("too few bars")
+    return {"price": round(bars[-1][4], 2),
+            "chg_pct": pct(bars[-1][4], bars[-2][4])}
+
+
 def idx_from_nse_csv():
     today = datetime.now(timezone.utc).date()
     for back in range(10):
@@ -220,19 +265,26 @@ def fetch_indices(prev):
             if o in old_idx and _new not in old_idx:
                 old_idx[_new] = old_idx[o]
 
-    def put(key, label, mkt, fn, *a):
-        try:
-            idx[key] = {"name": label, "market": mkt, **fn(*a)}
-        except Exception as e:
-            old = (prev.get("indices", {}) or {}).get(key)
-            if old:
-                idx[key] = old
-            print(f"  index {label} failed ({e}); kept previous" if old
-                  else f"  index {label} failed ({e}); no previous")
+    def put(key, label, mkt, fns):
+        """Try each (fn, args) source in order; last-known value is final fallback."""
+        for fn, args in fns:
+            try:
+                idx[key] = {"name": label, "market": mkt, **fn(*args)}
+                return
+            except Exception as e:
+                print(f"  index {label} via {fn.__name__} failed ({e})")
+        old = (prev.get("indices", {}) or {}).get(key)
+        if old:
+            idx[key] = old
+        print(f"  index {label}: kept previous" if old
+              else f"  index {label}: no previous")
 
-    put("spx", "S&P 500", "US", idx_from_stooq, "^spx")
-    put("ndx", "Nasdaq", "US", idx_from_nasdaq, "COMP")
-    put("dji", "Dow Jones", "US", idx_from_stooq, "^dji")
+    put("spx", "S&P 500", "US", [(idx_from_yahoo, ("^GSPC",)),
+                                 (idx_from_stooq, ("^spx",))])
+    put("ndx", "Nasdaq", "US", [(idx_from_yahoo, ("^IXIC",)),
+                                (idx_from_nasdaq, ("COMP",))])
+    put("dji", "Dow Jones", "US", [(idx_from_yahoo, ("^DJI",)),
+                                   (idx_from_stooq, ("^dji",))])
     try:
         nse = idx_from_nse_csv()
         idx["nifty"] = {"name": "Nifty 50", "market": "IN", **nse["Nifty 50"]}
@@ -408,6 +460,31 @@ def load_tickers():
             [(e["symbol"], e["name"]) for e in t["IN"]])
 
 
+def et_now():
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/New_York"))
+    except Exception:
+        return datetime.now(timezone.utc) - timedelta(hours=5)
+
+
+def us_source():
+    """'yahoo' when outside the US session and Yahoo already has a newer
+    session than Nasdaq (Nasdaq publishes hours after the close);
+    'nasdaq' otherwise, including all intraday runs."""
+    now = et_now()
+    mins = now.hour * 60 + now.minute
+    if now.weekday() < 5 and 9 * 60 + 30 <= mins < 16 * 60:
+        return "nasdaq"
+    nb = nasdaq_history("NVDA")
+    yb = yahoo_bars("NVDA")
+    if nb and yb and yb[-1][0].date() > nb[-1][0].date():
+        print(f"  Nasdaq latest {nb[-1][0].date()}, Yahoo latest "
+              f"{yb[-1][0].date()} -> US via Yahoo", flush=True)
+        return "yahoo"
+    return "nasdaq"
+
+
 def main():
     t0 = time.time()
     prev = {}
@@ -419,11 +496,38 @@ def main():
     US_T, IN_T = load_tickers()
     print(f"universe: {len(US_T)} US + {len(IN_T)} IN", flush=True)
 
-    # ---- US via Nasdaq ----
-    def us_one(sn):
-        sym, name = sn
-        bars = nasdaq_history(sym)
-        return analyze_bars(sym, name, "US", bars) if bars else {"error": sym}
+    # ---- US via Nasdaq, Yahoo when it has the newer session ----
+    src = us_source()
+    primary = yahoo_bars if src == "yahoo" else nasdaq_history
+    secondary = nasdaq_history if src == "yahoo" else yahoo_bars
+    print(f"US source: {src}", flush=True)
+
+    def fetch_us(fetch_fn, tickers):
+        def one(sn):
+            sym, name = sn
+            bars = fetch_fn(sym)
+            return analyze_bars(sym, name, "US", bars) if bars else {"error": sym}
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            return list(ex.map(one, tickers))
+
+    us_res = fetch_us(primary, US_T)
+    got = [r for r in us_res if "error" not in r]
+    if src == "yahoo" and len(got) < 450:
+        print(f"  Yahoo yielded only {len(got)}; refetching US via Nasdaq",
+              flush=True)
+        us_res = fetch_us(nasdaq_history, US_T)
+        got = [r for r in us_res if "error" not in r]
+        secondary = yahoo_bars
+    missing = [sn for sn, r in zip(US_T, us_res) if "error" in r]
+    if missing:
+        fill = fetch_us(secondary, missing)
+        filled = [r for r in fill if "error" not in r]
+        if filled:
+            print(f"  filled {len(filled)} missing US symbols from "
+                  f"secondary source: {[r['symbol'] for r in filled]}",
+                  flush=True)
+        got += filled
+    print(f"US: {len(got)}/{len(US_T)} symbols", flush=True)
 
     # ---- IN via NSE bhavcopy ----
     in_tickers = [s.replace(".NS", "") for s, _ in IN_T]
@@ -432,12 +536,7 @@ def main():
     in_hist, in_latest = nse_history(in_tickers)
     print(f"  NSE: {len(in_hist)} tickers, latest file {in_latest}", flush=True)
 
-    symbols = []
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        us_res = list(ex.map(us_one, US_T))
-    for r in us_res:
-        if "error" not in r:
-            symbols.append(r)
+    symbols = list(got)
     for t in in_tickers:
         bars = in_hist.get(t, [])
         if len(bars) >= 25:
@@ -471,10 +570,10 @@ def main():
     by_sym = {s["symbol"]: s for s in ok}
     desk = {}
     with ThreadPoolExecutor(max_workers=4) as ex:
-        news_map = dict(zip(desk_syms[:24],
+        news_map = dict(zip(desk_syms,
                             ex.map(lambda sym: fetch_news(by_sym[sym]["name"]),
-                                   desk_syms[:24])))
-    for sym in desk_syms[:24]:
+                                   desk_syms)))
+    for sym in desk_syms:
         desk[sym] = desk_card(by_sym[sym], news_map.get(sym, []))
 
     def pick(s):
@@ -499,7 +598,9 @@ def main():
         },
         "tech": tech,
         "disclaimer": ("Educational screener only — not financial advice. "
-                       "Free market data can be delayed ~15 min."),
+                       "Index levels update intraday; US stock prices "
+                       "update after market close (previous close shown "
+                       "during the session)."),
     }
     with open("docs/data/market.json", "w") as f:
         json.dump(payload, f)
