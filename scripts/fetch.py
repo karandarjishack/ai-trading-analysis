@@ -26,7 +26,7 @@ import json
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 from datetime import datetime, timedelta, timezone
 
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -34,7 +34,7 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 FROMDATE = (datetime.now(timezone.utc) - timedelta(days=100)).strftime("%Y-%m-%d")
 
 
-def http_get(url, timeout=30):
+def http_get(url, timeout=12):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
@@ -102,7 +102,7 @@ def bias_label(trend, chg_pct, sentiment=None):
 
 
 # ---------------- US: Nasdaq API ----------------
-def nasdaq_history(symbol, tries=3):
+def nasdaq_history(symbol, tries=2):
     """Daily bars (oldest->newest) as (date, o, h, l, c, v) tuples."""
     sym = symbol.replace("-", ".")  # BRK-B -> BRK.B
     url = (f"https://api.nasdaq.com/api/quote/{sym}/historical"
@@ -120,7 +120,7 @@ def nasdaq_history(symbol, tries=3):
             if len(bars) >= 25:
                 return bars
         except Exception:
-            time.sleep(2 * (a + 1))
+            time.sleep(1)
     return []
 
 
@@ -197,7 +197,7 @@ def idx_from_stooq(sym):
 
 
 # ---------------- Yahoo Finance (same-day session + indices) ----------------
-def yahoo_bars(symbol, tries=4):
+def yahoo_bars(symbol, tries=3):
     """Daily bars (oldest->newest) as (date, o, h, l, c, v) tuples."""
     sym = urllib.parse.quote(symbol)
     url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
@@ -219,7 +219,7 @@ def yahoo_bars(symbol, tries=4):
             if len(bars) >= 25:
                 return bars
         except Exception:
-            time.sleep(3 * (2 ** a))
+            time.sleep(2 * (2 ** a))
     return []
 
 
@@ -487,22 +487,18 @@ def et_now():
 
 def us_source():
     """(source, yahoo_session_date, nasdaq_session_date).
-    'yahoo' when outside the US session and Yahoo already has a newer
-    session than Nasdaq (Nasdaq publishes hours after the close);
-    'nasdaq' otherwise, including all intraday runs."""
+    Yahoo is primary at all hours: its daily bar carries the live
+    intraday price during the session and the final close after it,
+    while Nasdaq's API publishes hours late and can hang (Dec 17, 2026:
+    a run stuck 57+ min in the Nasdaq fetch froze the whole site).
+    Nasdaq is only the fallback when Yahoo's canary fails outright."""
+    yb = yahoo_bars("NVDA")
+    if yb:
+        return "yahoo", yb[-1][0].date().isoformat(), None
     nb = nasdaq_history("NVDA")
     nasdaq_date = nb[-1][0].date().isoformat() if nb else None
-    now = et_now()
-    mins = now.hour * 60 + now.minute
-    if now.weekday() < 5 and 9 * 60 + 30 <= mins < 16 * 60:
-        return "nasdaq", None, nasdaq_date
-    yb = yahoo_bars("NVDA")
-    yahoo_date = yb[-1][0].date().isoformat() if yb else None
-    if yahoo_date and (not nasdaq_date or yahoo_date > nasdaq_date):
-        print(f"  Nasdaq latest {nasdaq_date}, Yahoo latest "
-              f"{yahoo_date} -> US via Yahoo", flush=True)
-        return "yahoo", yahoo_date, nasdaq_date
-    return "nasdaq", yahoo_date, nasdaq_date
+    print("  Yahoo canary failed; US via Nasdaq fallback", flush=True)
+    return "nasdaq", None, nasdaq_date
 
 
 def main():
@@ -516,21 +512,39 @@ def main():
     US_T, IN_T = load_tickers()
     print(f"universe: {len(US_T)} US + {len(IN_T)} IN", flush=True)
 
-    # ---- US via Nasdaq, Yahoo when it has the newer session ----
+    # ---- US via Yahoo (live intraday + close), Nasdaq fallback ----
     src, yahoo_date, nasdaq_date = us_source()
     session_date = yahoo_date if src == "yahoo" else nasdaq_date
     primary = yahoo_bars if src == "yahoo" else nasdaq_history
     secondary = nasdaq_history if src == "yahoo" else yahoo_bars
     print(f"US source: {src}, session {session_date}", flush=True)
 
-    def fetch_us(fetch_fn, tickers):
+    def fetch_us(fetch_fn, tickers, budget=360):
+        """Parallel fetch with a hard total deadline: symbols not done
+        within budget seconds come back as errors for secondary fill,
+        so a hanging source can never stall the run (Dec 17, 2026)."""
         def one(sn):
             sym, name = sn
             bars = fetch_fn(sym)
             return analyze_bars(sym, name, "US", bars) if bars else {"error": sym}
         workers = 4 if fetch_fn is yahoo_bars else 8
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            return list(ex.map(one, tickers))
+        ex = ThreadPoolExecutor(max_workers=workers)
+        futs = {ex.submit(one, sn): sn for sn in tickers}
+        done, not_done = futures_wait(futs, timeout=budget)
+        results = []
+        for fut in done:
+            try:
+                results.append(fut.result())
+            except Exception:
+                results.append({"error": futs[fut][0]})
+        for fut in not_done:
+            results.append({"error": futs[fut][0]})
+            fut.cancel()
+        ex.shutdown(wait=False)
+        if not_done:
+            print(f"  fetch deadline: {len(not_done)} symbols timed out "
+                  f"after {budget}s", flush=True)
+        return results
 
     us_res = fetch_us(primary, US_T)
     got = [r for r in us_res if "error" not in r]
@@ -540,10 +554,14 @@ def main():
         us_res = fetch_us(nasdaq_history, US_T)
         got = [r for r in us_res if "error" not in r]
         secondary = yahoo_bars
+        if nasdaq_date is None:
+            nb = nasdaq_history("NVDA")
+            nasdaq_date = nb[-1][0].date().isoformat() if nb else None
         session_date = nasdaq_date
-    missing = [sn for sn, r in zip(US_T, us_res) if "error" in r]
+    missing_syms = {r["error"] for r in us_res if "error" in r}
+    missing = [sn for sn in US_T if sn[0] in missing_syms]
     if missing:
-        fill = fetch_us(secondary, missing)
+        fill = fetch_us(secondary, missing, budget=180)
         filled = [r for r in fill if "error" not in r]
         if filled:
             print(f"  filled {len(filled)} missing US symbols from "
@@ -574,12 +592,21 @@ def main():
 
     # Never regress: if this run's US session is older than the live
     # payload's (e.g. Yahoo failed in CI and Nasdaq has not published
-    # today's bars yet), keep the previous market.json untouched.
+    # today's bars yet), keep the live stocks/screens/tech — but still
+    # refresh index cards, market status, and timestamp so the page
+    # never freezes whole (Dec 17, 2026).
     prev_session = prev.get("us_session_date")
     if session_date and prev_session and session_date < prev_session:
         print(f"new US session {session_date} is older than live "
-              f"{prev_session}; keeping previous market.json unchanged",
+              f"{prev_session}; keeping live stocks, refreshing indices",
               flush=True)
+        now = datetime.now(timezone.utc)
+        prev["generated_at_utc"] = now.strftime("%Y-%m-%d %H:%M UTC")
+        prev["market_status"] = market_status(now)
+        prev["indices"] = fetch_indices(prev)
+        with open("docs/data/market.json", "w") as f:
+            json.dump(prev, f)
+        print("wrote index-only refresh of previous market.json", flush=True)
         return
 
     us = [s for s in ok if s["market"] == "US"]
@@ -632,9 +659,8 @@ def main():
         },
         "tech": tech,
         "disclaimer": ("Educational screener only — not financial advice. "
-                       "Index levels update intraday; US stock prices "
-                       "update after market close (previous close shown "
-                       "during the session)."),
+                       "US prices via Yahoo Finance: live intraday values "
+                       "during the session, final closes after it."),
     }
     with open("docs/data/market.json", "w") as f:
         json.dump(payload, f)
