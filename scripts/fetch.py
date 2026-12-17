@@ -151,19 +151,29 @@ def fetch_bhav(dt):
         return None
 
 
-def nse_history(tickers, max_days=60):
-    """{base_symbol: [bars oldest->newest]} + latest trading date."""
-    days = {}  # date -> {sym: bar}
+def nse_history(tickers, max_days=60, budget=150):
+    """{base_symbol: [bars oldest->newest]} + latest trading date.
+    Parallel with a hard deadline so a blocked NSE can't stall the run."""
     today = datetime.now(timezone.utc).date()
-    for back in range(120):
-        if len(days) >= max_days:
-            break
-        dt = today - timedelta(days=back)
-        if dt.weekday() >= 5:
-            continue
-        bars = fetch_bhav(dt)
+    candidates = [today - timedelta(days=b) for b in range(100)
+                  if (today - timedelta(days=b)).weekday() < 5]
+    days = {}
+    ex = ThreadPoolExecutor(max_workers=8)
+    futs = {ex.submit(fetch_bhav, dt): dt for dt in candidates}
+    done, not_done = futures_wait(futs, timeout=budget)
+    for fut in done:
+        try:
+            bars = fut.result()
+        except Exception:
+            bars = None
         if bars:
-            days[dt] = bars
+            days[futs[fut]] = bars
+    for fut in not_done:
+        fut.cancel()
+    ex.shutdown(wait=False)
+    if len(days) > max_days:
+        for dt in sorted(days)[:len(days) - max_days]:
+            del days[dt]
     hist = {t: [] for t in tickers}
     for dt in sorted(days):
         for t in tickers:
@@ -200,9 +210,10 @@ def idx_from_stooq(sym):
 def yahoo_bars(symbol, tries=3):
     """Daily bars (oldest->newest) as (date, o, h, l, c, v) tuples."""
     sym = urllib.parse.quote(symbol)
-    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
-           f"?range=6mo&interval=1d")
     for a in range(tries):
+        host = "query1" if a % 2 == 0 else "query2"
+        url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/{sym}"
+               f"?range=6mo&interval=1d")
         try:
             d = json.loads(http_get(url))
             res = d["chart"]["result"][0]
@@ -586,20 +597,20 @@ def main():
     ok = [s for s in symbols if "error" not in s]
     print(f"fetched: {len(ok)} symbols in {time.time()-t0:.0f}s", flush=True)
 
-    if not ok:
-        print("no symbols fetched; keeping previous market.json unchanged")
-        return
-
-    # Never regress: if this run's US session is older than the live
-    # payload's (e.g. Yahoo failed in CI and Nasdaq has not published
-    # today's bars yet), keep the live stocks/screens/tech — but still
-    # refresh index cards, market status, and timestamp so the page
-    # never freezes whole (Dec 17, 2026).
+    # Degrade, never regress or freeze: if coverage is incomplete
+    # (a source blocked/rate-limited, Dec 17, 2026 in GitHub Actions)
+    # or this run's US session is older than the live payload's, keep
+    # live stocks/screens/tech and refresh only index cards, market
+    # status, and timestamp.
+    us_n = sum(1 for s in ok if s["market"] == "US")
+    in_n = len(ok) - us_n
     prev_session = prev.get("us_session_date")
-    if session_date and prev_session and session_date < prev_session:
-        print(f"new US session {session_date} is older than live "
-              f"{prev_session}; keeping live stocks, refreshing indices",
-              flush=True)
+    regress = bool(session_date and prev_session
+                   and session_date < prev_session)
+    if prev and (us_n < 480 or in_n < 480 or regress):
+        print(f"degraded run (US {us_n}, IN {in_n}, session {session_date} "
+              f"vs live {prev_session}); keeping live stocks, "
+              f"refreshing indices", flush=True)
         now = datetime.now(timezone.utc)
         prev["generated_at_utc"] = now.strftime("%Y-%m-%d %H:%M UTC")
         prev["market_status"] = market_status(now)
@@ -607,6 +618,9 @@ def main():
         with open("docs/data/market.json", "w") as f:
             json.dump(prev, f)
         print("wrote index-only refresh of previous market.json", flush=True)
+        return
+    if not ok:
+        print("no symbols fetched and no previous payload; nothing to write")
         return
 
     us = [s for s in ok if s["market"] == "US"]
