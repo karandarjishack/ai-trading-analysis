@@ -597,28 +597,42 @@ def main():
     ok = [s for s in symbols if "error" not in s]
     print(f"fetched: {len(ok)} symbols in {time.time()-t0:.0f}s", flush=True)
 
-    # Degrade, never regress or freeze: if coverage is incomplete
-    # (a source blocked/rate-limited, Dec 17, 2026 in GitHub Actions)
-    # or this run's US session is older than the live payload's, keep
-    # live stocks/screens/tech and refresh only index cards, market
-    # status, and timestamp.
+    # Degrade per-market, never regress or freeze (Dec 17, 2026: sources
+    # blocked intermittently in GitHub Actions and locally). A market
+    # with incomplete coverage — or a US session older than live — is
+    # carried from the previous payload; the other market still
+    # refreshes. Only if both markets fail do we fall back to an
+    # index-only refresh of the previous payload.
     us_n = sum(1 for s in ok if s["market"] == "US")
     in_n = len(ok) - us_n
     prev_session = prev.get("us_session_date")
     regress = bool(session_date and prev_session
                    and session_date < prev_session)
     if prev and (us_n < 480 or in_n < 480 or regress):
-        print(f"degraded run (US {us_n}, IN {in_n}, session {session_date} "
-              f"vs live {prev_session}); keeping live stocks, "
-              f"refreshing indices", flush=True)
-        now = datetime.now(timezone.utc)
-        prev["generated_at_utc"] = now.strftime("%Y-%m-%d %H:%M UTC")
-        prev["market_status"] = market_status(now)
-        prev["indices"] = fetch_indices(prev)
-        with open("docs/data/market.json", "w") as f:
-            json.dump(prev, f)
-        print("wrote index-only refresh of previous market.json", flush=True)
-        return
+        prev_us = [s for s in prev.get("symbols", []) if s["market"] == "US"]
+        prev_in = [s for s in prev.get("symbols", []) if s["market"] == "IN"]
+        us_ok = us_n >= 480 and not regress
+        in_ok = in_n >= 480
+        print(f"degraded run (US {us_n} ok={us_ok}, IN {in_n} ok={in_ok}, "
+              f"session {session_date} vs live {prev_session})", flush=True)
+        if not us_ok and not in_ok:
+            now = datetime.now(timezone.utc)
+            prev["generated_at_utc"] = now.strftime("%Y-%m-%d %H:%M UTC")
+            prev["market_status"] = market_status(now)
+            prev["indices"] = fetch_indices(prev)
+            with open("docs/data/market.json", "w") as f:
+                json.dump(prev, f)
+            print("wrote index-only refresh of previous market.json",
+                  flush=True)
+            return
+        merged = ([s for s in ok if s["market"] == "US"] if us_ok else prev_us)
+        merged += ([s for s in ok if s["market"] == "IN"] if in_ok else prev_in)
+        ok = merged
+        if not us_ok:
+            session_date = prev_session
+        print(f"merged payload: {len(ok)} symbols "
+              f"({'fresh' if us_ok else 'carried'} US, "
+              f"{'fresh' if in_ok else 'carried'} IN)", flush=True)
     if not ok:
         print("no symbols fetched and no previous payload; nothing to write")
         return
