@@ -1,20 +1,24 @@
 name: Update market data
 
-
 on:
   schedule:
-    - cron: '0 4-21 * * 1-5' # Runs every hour, 04:00-21:59 UTC, Monday through Friday
+    # Every 15 min on weekdays during NSE + US market hours (04:00-19:30 UTC).
+    # Free market data is ~15 min delayed; the full 1000-stock pull takes ~7 min,
+    # so 15 min is the fastest sane cadence. Public repo = unlimited Actions minutes.
+    - cron: '*/15 4-19 * * 1-5'
+  workflow_dispatch:  # allow manual refresh from the Actions tab
 
-  workflow_dispatch:
-
+concurrency:
+  group: update-market-data
+  cancel-in-progress: true
 
 permissions:
   contents: write
 
-
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
